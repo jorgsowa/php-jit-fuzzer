@@ -32,26 +32,26 @@ Warning: Undefined variable $arr in %s on line 6
 
 Warning: Undefined array key 0 in %s on line 6
 
-Deprecated: Implicit conversion from float 4.6566128730773924E+21 to int loses precision in %s on line 6
+%s: %sfloat 4.6566128730773924E+21 %s in %s on line 6
 
 Warning: Undefined array key 1 in %s on line 6
 
-Deprecated: Implicit conversion from float 4.6566128730773924E+21 to int loses precision in %s on line 6
+%s: %sfloat 4.6566128730773924E+21 %s in %s on line 6
 
 Warning: Undefined array key 2 in %s on line 6
 
-Deprecated: Implicit conversion from float 4.6566128730773924E+21 to int loses precision in %s on line 6
+%s: %sfloat 4.6566128730773924E+21 %s in %s on line 6
 
 Warning: Undefined variable $arr in %s on line 6
 
 Warning: Undefined array key 0 in %s on line 6
 
-Deprecated: Implicit conversion from float INF to int loses precision in %s on line 6
+%s: %sfloat INF %s in %s on line 6
 
 Warning: Undefined array key 1 in %s on line 6
 
-Deprecated: Implicit conversion from float INF to int loses precision in %s on line 6
+%s: %sfloat INF %s in %s on line 6
 
 Warning: Undefined array key 2 in %s on line 6
 
-Deprecated: Implicit conversion from float INF to int loses precision in %s on line 6
+%s: %sfloat INF %s in %s on line 6
