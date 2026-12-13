@@ -16,6 +16,7 @@ function f() {
     echo "done\n";
 }
 f();
---EXPECT--
+--EXPECTF--
+Warning: unexpected NAN value was coerced to bool in %s on line 4
 t
 done
