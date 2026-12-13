@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Confirm phpt reproducers: --EXPECT-- must match a clean run and the affected --INI-- config must break it.
+"""Confirm phpt reproducers by running each on three tiers: vm (no opcache), opcache (opcache.jit=off) and jit (--INI-- as written).
 
-The phpt's opcache.jit value decides the category: off means an optimizer bug (clean run: no opcache),
-anything else a JIT bug (clean run: opcache.jit=off). A --SKIPIF-- printing "skip" excludes the PHP build. Exits 1 while any reproducer still breaks PHP or cannot be judged.
+The vm run must match --EXPECT--; a tier that breaks it is a hit. The first tier that hits decides the category:
+opcache means an optimizer bug, jit a JIT bug. A phpt with opcache.jit=off has no jit tier. A --SKIPIF-- printing
+"skip" excludes the PHP build. Exits 1 while any reproducer still breaks PHP or cannot be judged.
 """
 
 import argparse
@@ -20,7 +21,10 @@ BASE_INI = [
     "zend.assertions=1", "memory_limit=256M", "max_execution_time=0",
     "opcache.protect_memory=1", "opcache.file_update_protection=0",
 ]
-CLEAN_INI = {"optimizer": ["opcache.enable=0", "opcache.enable_cli=0"], "jit": ["opcache.jit=off"]}
+TIER_INI = {"vm": ["opcache.enable=0", "opcache.enable_cli=0"], "opcache": ["opcache.jit=off"], "jit": []}
+TIER_STATE = {"vm": {"opcache": False, "jit": False}, "opcache": {"opcache": True, "jit": False},
+              "jit": {"opcache": True, "jit": True}}
+TIER_CATEGORY = {"opcache": "optimizer", "jit": "jit"}
 JIT_OFF = {"off", "disable", "0"}
 FAILING = {"confirmed", "flaky", "inconclusive", "error"}
 STATUS_ICON = {"confirmed": "❌", "flaky": "⚠️", "inconclusive": "❓", "error": "❓", "not-reproduced": "✅",
@@ -152,45 +156,54 @@ def verify(php, phpt, extra_ini, repeats, timeout, workdir, outdir):
     sections = parse_phpt(phpt)
     ini = [line.strip() for line in sections["INI"].splitlines() if line.strip() and not line.startswith(";")]
     cat = category(ini)
-    affected = extra_ini + BASE_INI + ini
-    clean = affected + CLEAN_INI[cat]
-    reason = skip_reason(php, sections, affected, workdir, timeout)
+    tiers = ["vm", "opcache"] + (["jit"] if cat == "jit" else [])
+    tier_ini = {t: extra_ini + BASE_INI + ini + TIER_INI[t] for t in tiers}
+    reason = skip_reason(php, sections, tier_ini[tiers[-1]], workdir, timeout)
     if reason:
         return {"category": cat, "test": sections["TEST"].strip(), "ini": ini, "status": "skipped", "detail": reason}
-    check_state(php, affected, {"opcache": True, "jit": cat == "jit"}, workdir, timeout)
-    check_state(php, clean, {"opcache": cat == "jit", "jit": False}, workdir, timeout)
+    for t in tiers:
+        check_state(php, tier_ini[t], TIER_STATE[t], workdir, timeout)
 
-    src = os.path.join(workdir, os.path.splitext(os.path.basename(phpt))[0] + ".php")
+    name = os.path.splitext(os.path.basename(phpt))[0]
+    src = os.path.join(workdir, name + ".php")
     with open(src, "w", encoding="utf-8") as f:
         f.write(sections["FILE"])
-    name = os.path.splitext(os.path.basename(phpt))[0]
     expected = sections.get("EXPECT", sections.get("EXPECTF"))
-    result = {"category": cat, "test": sections["TEST"].strip(), "ini": ini, "expected": expected}
+    result = {"category": cat, "test": sections["TEST"].strip(), "ini": ini, "expected": expected, "runs": {}}
 
-    cleans = [run_php(php, src, clean, timeout) for _ in range(repeats)]
-    dump(os.path.join(outdir, f"{name}.clean.txt"), cleans[0])
-    result["clean"] = [run_info(r, failure(r) or (None if matches_expect(sections, r[1]) else "output"))
-                       for r in cleans]
-    problems = {failure(r) for r in cleans} - {None}
+    def kind(res):
+        return failure(res) or (None if matches_expect(sections, res[1]) else "output")
+
+    base = [run_php(php, src, tier_ini["vm"], timeout) for _ in range(repeats)]
+    dump(os.path.join(outdir, f"{name}.vm.txt"), base[0])
+    result["runs"]["vm"] = [run_info(r, kind(r)) for r in base]
+    problems = {failure(r) for r in base} - {None}
     if problems:
-        return dict(result, status="inconclusive", detail=f"clean run fails: {', '.join(sorted(problems))}")
-    if len({(r[0], r[1]) for r in cleans}) > 1:
-        return dict(result, status="inconclusive", detail="clean run is nondeterministic")
-    if not matches_expect(sections, cleans[0][1]):
-        return dict(result, status="inconclusive", detail="clean run does not match --EXPECT--")
+        return dict(result, status="inconclusive", detail=f"vm run fails: {', '.join(sorted(problems))}")
+    if len({(r[0], r[1]) for r in base}) > 1:
+        return dict(result, status="inconclusive", detail="vm run is nondeterministic")
+    if not matches_expect(sections, base[0][1]):
+        return dict(result, status="inconclusive", detail="vm run does not match --EXPECT--")
 
-    runs, dumped = [], False
-    for _ in range(repeats):
-        res = run_php(php, src, affected, timeout)
-        kind = failure(res) or (None if matches_expect(sections, res[1]) else "output")
-        if kind and not dumped:
-            dump(os.path.join(outdir, f"{name}.affected.txt"), res)
-            dumped = True
-        runs.append(run_info(res, kind))
-    result["affected"] = runs
-    hits = [r["kind"] for r in runs if r["kind"]]
-    status = "confirmed" if len(hits) == repeats else "flaky" if hits else "not-reproduced"
-    detail = f"{'/'.join(sorted(set(hits)))} ({len(hits)}/{repeats})" if hits else "-"
+    broken = {}
+    for t in tiers[1:]:
+        runs, dumped = [], False
+        for _ in range(repeats):
+            res = run_php(php, src, tier_ini[t], timeout)
+            k = kind(res)
+            if k and not dumped:
+                dump(os.path.join(outdir, f"{name}.{t}.txt"), res)
+                dumped = True
+            runs.append(run_info(res, k))
+        result["runs"][t] = runs
+        hits = [r["kind"] for r in runs if r["kind"]]
+        if hits:
+            broken[t] = hits
+    if not broken:
+        return dict(result, status="not-reproduced", detail="-")
+    result["category"] = TIER_CATEGORY[next(iter(broken))]
+    status = "confirmed" if any(len(h) == repeats for h in broken.values()) else "flaky"
+    detail = "; ".join(f"{t}: {'/'.join(sorted(set(h)))} ({len(h)}/{repeats})" for t, h in broken.items())
     return dict(result, status=status, detail=detail)
 
 
@@ -219,32 +232,40 @@ def fence(text, lang=""):
 
 
 def example_run(r):
-    """The run that best shows the result: the first failing affected run, else the first one."""
-    runs = r.get("affected") or r.get("clean") or []
-    return next((x for x in runs if x["kind"]), runs[0] if runs else None)
+    """The (tier, run) that best shows the result: the first failing run, else the first run of the last tier."""
+    runs = [(t, x) for t, xs in r.get("runs", {}).items() for x in xs]
+    last = [(t, x) for t, x in runs if t == runs[-1][0]]
+    return next(((t, x) for t, x in runs if x["kind"]), last[0] if last else (None, None))
+
+
+def tier_cell(r, tier):
+    runs = r.get("runs", {}).get(tier)
+    if not runs:
+        return "-"
+    hits = [x["kind"] for x in runs if x["kind"]]
+    return f"{'/'.join(sorted(set(hits)))} ({len(hits)}/{len(runs)})" if hits else "ok"
 
 
 def report(phpt, r):
     lines = [f"#### `{phpt}`: {r['status']}", "", f"**{r.get('test') or '?'}** ({r['category']}): {r['detail']}", ""]
     if r.get("ini"):
         lines += ["INI:", fence("\n".join(r["ini"]), "ini"), ""]
-    for label, key in (("Clean", "clean"), ("Affected", "affected")):
-        if r.get(key):
-            kinds = ", ".join(f"rc={x['rc']} {x['kind'] or 'ok'}" for x in r[key])
-            lines.append(f"- {label} runs: {kinds}")
+    for tier, runs in r.get("runs", {}).items():
+        kinds = ", ".join(f"rc={x['rc']} {x['kind'] or 'ok'}" for x in runs)
+        lines.append(f"- {tier} runs: {kinds}")
     lines.append("")
-    run = example_run(r)
+    tier, run = example_run(r)
     if run and r.get("expected") is not None:
         diff = difflib.unified_diff(r["expected"].replace("\r\n", "\n").strip().splitlines(),
                                     run["stdout"].replace("\r\n", "\n").strip().splitlines(),
                                     "expected", "actual", lineterm="")
         diff = "\n".join(diff)
         if diff:
-            lines += ["Output diff:", fence(clip(diff), "diff"), ""]
+            lines += [f"Output diff ({tier}):", fence(clip(diff), "diff"), ""]
         else:
-            lines += ["Output matches expected.", ""]
+            lines += [f"Output matches expected ({tier}).", ""]
     if run and run["stderr"].strip():
-        lines += ["stderr:", fence(clip(run["stderr"].rstrip())), ""]
+        lines += [f"stderr ({tier}):", fence(clip(run["stderr"].rstrip())), ""]
     return "\n".join(lines) + "\n"
 
 
@@ -292,8 +313,9 @@ def main():
     failing = [p for p, r in rows if r["status"] in FAILING]
     md = [f"### Reproducers on PHP {version}", "",
           f"Each config ran {a.repeats}x. **{len(failing)}/{len(rows)} still reproduce or cannot be judged.**", "",
-          "| Reproducer | Category | Status | Detail |", "|---|---|---|---|"]
-    md += [f"| `{p}` | {r['category']} | {STATUS_ICON[r['status']]} {r['status']} | {r['detail']} |" for p, r in rows]
+          "| Reproducer | Category | Status | VM | Opcache | JIT | Detail |", "|---|---|---|---|---|---|---|"]
+    md += [f"| `{p}` | {r['category']} | {STATUS_ICON[r['status']]} {r['status']} | "
+           f"{' | '.join(tier_cell(r, t) for t in TIER_INI)} | {r['detail']} |" for p, r in rows]
     md = "\n".join(md) + "\n"
     details = "".join(f"<details{' open' if r['status'] in FAILING else ''}><summary>{p}: {r['status']}</summary>\n\n"
                       f"{report(p, r)}\n</details>\n\n" for p, r in rows)
